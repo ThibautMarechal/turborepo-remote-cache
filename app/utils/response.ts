@@ -37,3 +37,7 @@ export function internalServerError(body?: BodyInit | null, init?: ResponseInit)
 export function conflict(body?: BodyInit | null, init?: ResponseInit): Response {
   return createResponse(409, body, init);
 }
+
+export function insufficientStorage(body?: BodyInit | null, init?: ResponseInit): Response {
+  return createResponse(507, body, init);
+}

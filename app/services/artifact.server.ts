@@ -1,8 +1,9 @@
-import type { Artifact } from '@prisma/client';
+import type { Artifact, Team, User } from '@prisma/client';
 import type { CleanPeriod } from '~/clean/CleanPeriod';
 import { getDateFromPeriod } from '~/clean/utils';
 import type { TurboContext } from '~/types/TurboContext';
 import { DEFAULT_ORDER_BY, type OrderBy } from '~/utils/sort';
+import { getStorageLimitConfig, StorageLimitStrategy } from '~/utils/storageLimit';
 import { client } from './prismaClient.server';
 import { CacheStorage } from './storage.server';
 
@@ -133,6 +134,38 @@ export async function getArtifactsSize({ userId, teamId }: { userId?: string; te
 }
 
 const CLEAN_BATCH_SIZE = 100;
+
+type ArtifactWithOwner = Artifact & { user: User; team: Team | null };
+
+/**
+ * Remove the files from the storage first, then delete from the database only the artifacts
+ * whose file has been successfully removed (failed ones are kept so they can be retried later).
+ */
+async function removeArtifacts(storage: CacheStorage, artifacts: ArtifactWithOwner[]) {
+  let deletedCount = 0;
+  let failedCount = 0;
+  const storageCleaning = await Promise.allSettled(artifacts.map((a) => storage.removeArtifact(a)));
+  const removedIds: string[] = [];
+  artifacts.forEach((artifact, index) => {
+    if (storageCleaning[index].status === 'rejected') {
+      console.warn(`Failed to clean artifact ${artifact.id} from storage`);
+      failedCount++;
+    } else {
+      removedIds.push(artifact.id);
+    }
+  });
+
+  if (removedIds.length) {
+    try {
+      const { count } = await client.artifact.deleteMany({ where: { id: { in: removedIds } } });
+      deletedCount += count;
+    } catch (e) {
+      console.warn(`Failed to clean ${removedIds.length} artifacts from database`, e);
+      failedCount += removedIds.length;
+    }
+  }
+  return { deletedCount, failedCount };
+}
 const runningCleanups = new Set<string>();
 
 type CleanScope = { userId?: string; teamId?: string };
@@ -206,26 +239,9 @@ export async function deleteArtifactByPeriod(period: CleanPeriod, { teamId, user
     }
     cursor = batch[batch.length - 1].id;
 
-    const storageCleaning = await Promise.allSettled(batch.map((a) => storage.removeArtifact(a)));
-    const removedIds: string[] = [];
-    batch.forEach((artifact, index) => {
-      if (storageCleaning[index].status === 'rejected') {
-        console.warn(`Failed to clean artifact ${artifact.id} from storage`);
-        failedCount++;
-      } else {
-        removedIds.push(artifact.id);
-      }
-    });
-
-    if (removedIds.length) {
-      try {
-        const { count } = await client.artifact.deleteMany({ where: { id: { in: removedIds } } });
-        deletedCount += count;
-      } catch (e) {
-        console.warn(`Failed to clean ${removedIds.length} artifacts from database`, e);
-        failedCount += removedIds.length;
-      }
-    }
+    const result = await removeArtifacts(storage, batch);
+    deletedCount += result.deletedCount;
+    failedCount += result.failedCount;
 
     // Let the event loop breathe between batches so the server keeps answering other requests
     await new Promise((resolve) => setImmediate(resolve));
@@ -237,4 +253,97 @@ export async function deleteArtifactByPeriod(period: CleanPeriod, { teamId, user
     console.log(`🚮 Successfully deleted ${deletedCount} artifacts`);
   }
   return { deletedCount, failedCount };
+}
+
+export class StorageLimitReachedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageLimitReachedError';
+  }
+}
+
+// Evictions are serialized so concurrent uploads don't compute their room on the same stale total size
+let evictionQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Make sure there is room in the storage for a new artifact of the given size, according to STORAGE_MAX_SIZE.
+ * - "block" strategy: throws a StorageLimitReachedError when the new artifact would exceed the limit
+ * - "evict" strategy: deletes the least recently used artifacts (oldest hit, or oldest created when never hit) until it fits
+ * A new artifact bigger than the limit itself is always refused.
+ */
+export async function ensureStorageCapacity(incomingSize: number) {
+  const { maxSize, strategy } = getStorageLimitConfig();
+  if (maxSize === null) {
+    return;
+  }
+  if (incomingSize > maxSize) {
+    throw new StorageLimitReachedError(`Artifact size (${incomingSize}B) exceeds the storage limit (${maxSize}B)`);
+  }
+  if (strategy === StorageLimitStrategy.BLOCK) {
+    const currentSize = await getArtifactsSize();
+    // When the size of the incoming artifact is unknown (0), block only once the limit is reached
+    if (incomingSize > 0 ? currentSize + incomingSize > maxSize : currentSize >= maxSize) {
+      throw new StorageLimitReachedError(`Storage limit reached (${currentSize}B used of ${maxSize}B)`);
+    }
+    return;
+  }
+  const eviction = evictionQueue.then(() => evictArtifacts(maxSize - incomingSize));
+  evictionQueue = eviction.catch(() => undefined);
+  await eviction;
+}
+
+/**
+ * Delete the least recently used artifacts until the total size is lower or equal to the target size.
+ */
+async function evictArtifacts(targetSize: number) {
+  const storage = new CacheStorage();
+  let currentSize = await getArtifactsSize();
+  if (currentSize <= targetSize) {
+    return;
+  }
+  console.log(`🚮 Storage limit: evicting least recently used artifacts (${currentSize}B used, target ${targetSize}B)`);
+  let deletedCount = 0;
+  let failedCount = 0;
+  const failedIds = new Set<string>();
+
+  while (currentSize > targetSize) {
+    const oldest = await client.$queryRaw<{ id: string; contentLength: number }[]>`
+      SELECT "id", "contentLength" FROM "Artifact"
+      ORDER BY COALESCE("lastHitDate", "creationDate") ASC, "id" ASC
+      LIMIT ${CLEAN_BATCH_SIZE + failedIds.size}`;
+    // Only take what is needed to get under the target size
+    const ids: string[] = [];
+    let toFree = currentSize - targetSize;
+    for (const artifact of oldest) {
+      if (toFree <= 0) {
+        break;
+      }
+      if (failedIds.has(artifact.id)) {
+        continue;
+      }
+      ids.push(artifact.id);
+      toFree -= artifact.contentLength;
+    }
+    if (ids.length === 0) {
+      break;
+    }
+    const artifacts = await client.artifact.findMany({ where: { id: { in: ids } }, include: { user: true, team: true } });
+    const result = await removeArtifacts(storage, artifacts);
+    deletedCount += result.deletedCount;
+    failedCount += result.failedCount;
+    if (result.failedCount > 0) {
+      const remaining = await client.artifact.findMany({ where: { id: { in: ids } }, select: { id: true } });
+      remaining.forEach(({ id }) => failedIds.add(id));
+    }
+    currentSize = await getArtifactsSize();
+  }
+
+  if (failedCount > 0) {
+    console.error(`🚮 Storage limit: evicted ${deletedCount} artifacts, failed to remove ${failedCount} artifacts`);
+  } else {
+    console.log(`🚮 Storage limit: evicted ${deletedCount} artifacts`);
+  }
+  if (currentSize > targetSize) {
+    throw new StorageLimitReachedError(`Unable to free enough storage (${currentSize}B used, target ${targetSize}B)`);
+  }
 }

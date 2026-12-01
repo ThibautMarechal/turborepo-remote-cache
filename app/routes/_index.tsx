@@ -20,6 +20,7 @@ import { isAdmin } from '~/roles/rights';
 import { json, useLoaderData } from '~/utils/superjson';
 import StorageStats from '~/component/StorageStats';
 import NoSsr from '~/component/NoSsr';
+import { getStorageLimitConfig, type StorageLimitConfig } from '~/utils/storageLimit';
 
 export const loader: LoaderFunction = async ({ request }) => {
   await requireCookieAuth(request);
@@ -42,11 +43,12 @@ export const loader: LoaderFunction = async ({ request }) => {
     tokens,
     savedLocally,
     savedRemotely,
+    storageLimit: getStorageLimitConfig(),
   });
 };
 
 export default function DashBoard() {
-  const { users, teams, sessions, artifacts, artifactsSize, tokens, savedLocally, savedRemotely } = useLoaderData<{
+  const { users, teams, sessions, artifacts, artifactsSize, tokens, savedLocally, savedRemotely, storageLimit } = useLoaderData<{
     users: number;
     teams: number;
     sessions: number;
@@ -55,6 +57,7 @@ export default function DashBoard() {
     tokens: number;
     savedLocally: TimeSavedByMonth[];
     savedRemotely: TimeSavedByMonth[];
+    storageLimit: StorageLimitConfig;
   }>();
   return (
     <div className="flex w-full justify-center items-center flex-col gap-5 mt-5">
@@ -109,7 +112,7 @@ export default function DashBoard() {
           />
         </HasRights>
       </Stats>
-      <StorageStats size={artifactsSize} />
+      <StorageStats size={artifactsSize} limit={storageLimit} />
       <NoSsr>
         <TimeSavedStats local={savedLocally} remote={savedRemotely} />
       </NoSsr>

@@ -36,6 +36,10 @@ Self-host your [turborepo remote cache](https://turborepo.org/docs/features/remo
 ### Storage configuration
 
 - STORAGE_TYPE : the type of storage to use (default: fs, options: fs ,s3, azure)
+- STORAGE_MAX_SIZE : the global max size of all the cached artifacts (e.g. `500MB`, `10GB`, `1TB`, or a number of bytes; units are binary, 1KB = 1024B). Not set means no limit
+- STORAGE_MAX_SIZE_STRATEGY : what to do when an upload would exceed `STORAGE_MAX_SIZE` (default: block, options: block, evict)
+  - `block` : the new artifact is refused (HTTP 507), the existing artifacts are kept
+  - `evict` : the least recently used artifacts (oldest last hit, or oldest creation when never hit) are deleted until the new artifact fits
 
 #### fs (File Storage)
 
