@@ -5,8 +5,17 @@ import { DURATION_HEADER, getTurboContext } from '~/utils/turboContext';
 import { requireCookieAuth, requireTokenAuth } from '~/services/authentication.server';
 import { getTeamFromRequest } from '~/services/teams.server';
 import { allowMethods, METHOD } from '~/utils/method';
-import { accepted, unprocessableEntity, internalServerError, notFound, conflict } from '~/utils/response';
-import { existArtifactByHash, getArtifactByHash, getArtifactDuration, getArtifactId, hitArtifact, insertArtifact } from '~/services/artifact.server';
+import { accepted, unprocessableEntity, internalServerError, notFound, conflict, insufficientStorage } from '~/utils/response';
+import {
+  ensureStorageCapacity,
+  existArtifactByHash,
+  getArtifactByHash,
+  getArtifactDuration,
+  getArtifactId,
+  hitArtifact,
+  insertArtifact,
+  StorageLimitReachedError,
+} from '~/services/artifact.server';
 import type { User } from '@prisma/client';
 import { requireTeamMember } from '~/roles/rights';
 import debug from 'debug';
@@ -88,7 +97,17 @@ export const action: ActionFunction = async ({ request, params, context }) => {
 
   const storage = new CacheStorage();
 
-  const contentLength = Number.parseInt((request.headers.get('Content-Length') as string) ?? 0);
+  const contentLength = Number.parseInt(request.headers.get('Content-Length') ?? '0') || 0;
+  try {
+    await ensureStorageCapacity(contentLength);
+  } catch (err) {
+    if (err instanceof StorageLimitReachedError) {
+      console.warn(`Artifact ${getArtifactId(turboCtx)} refused: ${err.message}`);
+      throw insufficientStorage(err.message);
+    }
+    console.error(err);
+    throw internalServerError();
+  }
   try {
     await Promise.all([
       // The real type of request.body is ReadableStream. Somehow ReadableStream can be used as AsyncIterator
